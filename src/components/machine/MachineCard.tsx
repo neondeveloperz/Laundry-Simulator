@@ -4,7 +4,7 @@ import {
   BarChart3, X, Play, Square, SkipForward,
   AlertTriangle, Lock, Unlock, DoorOpen, DoorClosed,
   Waves, Wind, Droplets, RotateCw, Flame, CheckCircle2,
-  Pause, CircleMinus, Check, Trash2,
+  Pause, CircleMinus, Check, Trash2, Clock,
 } from "lucide-react"
 import { trackedInvoke } from "@/lib/tauri"
 import { removeMachine } from "@/lib/commands"
@@ -38,15 +38,66 @@ interface MachineCardProps {
   config: SimulatorConfig | null
 }
 
+// ── Step schedule helper (mirrors src-tauri/src/programs.rs) ──
+function getProgramSteps(machine: Machine, programMinutes: number, customSteps?: { name: string; duration_mins: number }[] | null) {
+  if (customSteps && customSteps.length > 0) {
+    return customSteps
+  }
+  if (machine.machine_type === "Washer") {
+    const fill = Math.max(1, Math.floor((programMinutes * 30) / 100))
+    const wash = Math.max(1, Math.floor((programMinutes * 45) / 100))
+    const rinse = Math.max(1, Math.floor((programMinutes * 15) / 100))
+    const spin = Math.max(1, programMinutes - (fill + wash + rinse))
+    return [
+      { name: "Filling",  duration_mins: fill },
+      { name: "Washing",  duration_mins: wash },
+      { name: "Rinsing",  duration_mins: rinse },
+      { name: "Spinning", duration_mins: spin },
+    ]
+  }
+  const dry = Math.max(1, Math.floor((programMinutes * 85) / 100))
+  const cool = Math.max(1, programMinutes - dry)
+  return [
+    { name: "Drying",    duration_mins: dry },
+    { name: "Cool Down", duration_mins: cool },
+  ]
+}
+
+function getActiveStepInfo(
+  steps: { name: string; duration_mins: number }[],
+  timeRemaining: number,
+) {
+  const totalSec = steps.reduce((sum, s) => sum + s.duration_mins * 60, 0)
+  const elapsed = Math.max(0, totalSec - timeRemaining)
+  let acc = 0
+  for (let i = 0; i < steps.length; i++) {
+    const dur = steps[i].duration_mins * 60
+    if (elapsed < acc + dur || i === steps.length - 1) {
+      const stepRemain = Math.max(0, acc + dur - elapsed)
+      return { index: i, step: steps[i], stepRemain, totalSec }
+    }
+    acc += dur
+  }
+  return { index: 0, step: steps[0], stepRemain: timeRemaining, totalSec }
+}
+
+function formatEta(seconds: number): string {
+  if (seconds <= 0) return "--:--"
+  const eta = new Date(Date.now() + seconds * 1000)
+  return `${String(eta.getHours()).padStart(2, "0")}:${String(eta.getMinutes()).padStart(2, "0")}`
+}
+
 // ── Drum visual ───────────────────────────────────────────────
 function MachineVisual({
   machine,
   tempHistory,
   waterHistory,
+  programSeconds,
 }: {
   machine: Machine
   tempHistory: number[]
   waterHistory: number[]
+  programSeconds: number
 }) {
   const isActive   = !["Idle", "Completed", "Error"].includes(machine.state)
   const isSpinning = machine.state === "Spinning" || machine.state === "Drying"
@@ -154,9 +205,13 @@ function MachineVisual({
           </>
         )}
         <div className="flex items-center justify-between text-xs">
-          <span className="text-muted-foreground">Time</span>
-          <span className={cn("font-mono font-semibold", isActive && "text-primary")}>
-            {formatTime(machine.time_remaining)}
+          <span className="text-muted-foreground flex items-center gap-1">
+            <Clock size={11} /> Time
+          </span>
+          <span className={cn("font-mono font-semibold tabular-nums", isActive ? "text-primary" : "text-muted-foreground")}>
+            {isActive || machine.time_remaining > 0
+              ? formatTime(machine.time_remaining)
+              : formatTime(programSeconds)}
           </span>
         </div>
       </div>
@@ -195,6 +250,14 @@ export function MachineCard({ machine, onRefresh, onToast, config }: MachineCard
   const currentProgram = programs.find(p => p.id === machine.program)
   const currentPrice   = currentProgram?.price ?? 40
   const hasCoins       = machine.coins >= currentPrice
+  const steps          = getProgramSteps(machine, currentProgram?.minutes ?? 30, currentProgram?.steps)
+  const stepInfo       = getActiveStepInfo(steps, machine.time_remaining)
+  const totalSeconds   = stepInfo.totalSec
+  const actualProgress = isComplete
+    ? 100
+    : isActive && totalSeconds > 0
+      ? Math.min(100, Math.max(0, Math.round(((totalSeconds - machine.time_remaining) / totalSeconds) * 100)))
+      : progress
 
   const cmd = async (command: string, args?: Record<string, unknown>) => {
     try {
@@ -325,7 +388,7 @@ export function MachineCard({ machine, onRefresh, onToast, config }: MachineCard
       </div>
 
       {/* ── Drum visual + stats ── */}
-      <MachineVisual machine={machine} tempHistory={tempHistory} waterHistory={waterHistory} />
+      <MachineVisual machine={machine} tempHistory={tempHistory} waterHistory={waterHistory} programSeconds={totalSeconds} />
 
       {/* ── State + Door ── */}
       <div className="flex items-center justify-between gap-2">
@@ -423,7 +486,9 @@ export function MachineCard({ machine, onRefresh, onToast, config }: MachineCard
           </button>
         ))}
         {currentProgram && (
-          <span className="text-[9px] text-muted-foreground ml-auto">{currentProgram.label} · {currentPrice}฿</span>
+          <span className="text-[9px] text-muted-foreground ml-auto tabular-nums">
+            {currentProgram.label} · {currentProgram.minutes}m · {currentPrice}฿
+          </span>
         )}
       </div>
 
@@ -470,12 +535,19 @@ export function MachineCard({ machine, onRefresh, onToast, config }: MachineCard
         )}
       </div>
 
-      {/* ── Progress bar ── */}
+      {/* ── Progress bar & Step timeline ── */}
       {machine.state !== "Idle" && (
-        <div className="space-y-1">
-          <div className="flex justify-between text-[10px] text-muted-foreground">
-            <span>{progress}%</span>
-            <span>{formatTime(machine.time_remaining)}</span>
+        <div className="space-y-1.5 rounded-lg bg-muted/40 p-2 border border-border/50">
+          <div className="flex items-center justify-between text-[10px]">
+            <span className="font-medium text-foreground/90">
+              {isActive
+                ? `Step ${stepInfo.index + 1}/${steps.length} · ${stepInfo.step.name} (${formatTime(stepInfo.stepRemain)})`
+                : machine.state}
+            </span>
+            <span className="font-mono text-muted-foreground tabular-nums">
+              {actualProgress}% · {formatTime(machine.time_remaining)} / {formatTime(totalSeconds)}
+              {isActive && ` · ETA ${formatEta(machine.time_remaining)}`}
+            </span>
           </div>
           <div className="h-1.5 rounded-full bg-muted overflow-hidden">
             <div
@@ -485,9 +557,36 @@ export function MachineCard({ machine, onRefresh, onToast, config }: MachineCard
                 : isComplete ? "bg-emerald-500"
                 : "bg-primary",
               )}
-              style={{ width: `${progress}%` }}
+              style={{ width: `${actualProgress}%` }}
             />
           </div>
+          {isActive && steps.length > 1 && (
+            <div className="grid gap-1 pt-0.5" style={{ gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))` }}>
+              {steps.map((s, idx) => (
+                <div
+                  key={`${s.name}-${idx}`}
+                  className={cn(
+                    "text-[9px] text-center truncate rounded px-1 py-0.5 font-medium transition-colors",
+                    idx < stepInfo.index
+                      ? "bg-primary/20 text-primary"
+                      : idx === stepInfo.index
+                        ? "bg-primary text-primary-foreground"
+                        : "bg-muted text-muted-foreground",
+                  )}
+                  title={`${s.name} (${s.duration_mins}m)`}
+                >
+                  {s.name}{" "}
+                  <span className="font-mono opacity-80">
+                    {idx < stepInfo.index
+                      ? "✓"
+                      : idx === stepInfo.index
+                        ? formatTime(stepInfo.stepRemain)
+                        : `${s.duration_mins}m`}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

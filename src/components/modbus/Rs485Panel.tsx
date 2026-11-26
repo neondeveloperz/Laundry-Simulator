@@ -284,7 +284,7 @@ export function Rs485Panel({ onToast, onRefresh, machines = [] }: Rs485PanelProp
           )} />
           <Cable size={16} className="text-muted-foreground" />
           <div className="flex flex-col">
-            <span className="text-sm font-bold tracking-tight">Modbus RTU Slave (Multi-Port)</span>
+            <span className="text-sm font-bold tracking-tight">Modbus Slave (Multi-Port RTU / TCP)</span>
             <span className="text-[10px] text-muted-foreground font-mono">
               {isAnyConnected
                 ? `${connectedCount} active port${connectedCount > 1 ? "s" : ""} connected`
@@ -392,7 +392,7 @@ export function Rs485Panel({ onToast, onRefresh, machines = [] }: Rs485PanelProp
               </div>
               <input
                 type="text"
-                placeholder="Or enter custom device path (e.g. /dev/pts/1)"
+                placeholder="Or enter custom path (e.g. COM7, /dev/ttyUSB0, tcp://0.0.0.0:5020)"
                 className="w-full h-7 rounded border border-input bg-background px-2 text-[10px] font-mono focus:outline-none focus:ring-1 focus:ring-primary mt-1"
                 value={newPortName}
                 onChange={e => setNewPortName(e.target.value)}
