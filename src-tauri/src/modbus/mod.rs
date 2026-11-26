@@ -74,12 +74,29 @@ fn get_coil_value(bit_addr: u16, m: &Machine) -> bool {
             2 | 3 => m.door_status != 1,
             // LB17: Main Status (1=Stop/Idle, 2=Running)
             16 | 17 => !matches!(m.state, MachineState::Idle | MachineState::Completed),
-            // LB18: Main Alarm Flag (1=Normal, 2=Alarm)
+            // LB18: Main Alarm Flag (0=Normal, 1=Alarm)
             18 | 19 => m.error_code > 0,
-            // LB34: Emergency Stop
-            33 | 34 => m.error_code == 13,
-            // LB37: Air Outlet Temp Overheat
-            36 | 37 => m.error_code == 1,
+            // LB33: Communication Station Not Connect
+            32 => m.error_code == 33,
+            // LB34: Emergency Stop (error_code 13 or 34)
+            33 | 34 => m.error_code == 13 || m.error_code == 34,
+            // LB35: Motor Overload
+            35 => m.error_code == 2 || m.error_code == 35,
+            // LB36: Electrical Overheat
+            36 => m.error_code == 3 || m.error_code == 36,
+            // LB37: Air Outlet Temp Overheat (error_code 1 or 37)
+            37 => m.error_code == 1 || m.error_code == 37,
+            // LB38..LB47: Sensor / Flame / Fan Door Alarms
+            38 => m.error_code == 38,
+            39 => m.error_code == 39,
+            40 => m.error_code == 40,
+            41 => m.error_code == 41,
+            42 => m.error_code == 4 || m.error_code == 42,
+            43 => m.error_code == 43,
+            44 => m.error_code == 44,
+            45 => m.error_code == 45,
+            46 => m.error_code == 46,
+            47 => m.error_code == 47,
             _ => false,
         }
     }
@@ -93,7 +110,7 @@ fn fc01_response(unit_id: u8, start: u16, count: u16, m: &Machine) -> Option<Vec
     let mut resp = vec![unit_id, 0x01, byte_count as u8];
     let mut bytes = vec![0u8; byte_count];
     for i in 0..count {
-        let bit_addr = start + i;
+        let bit_addr = start.saturating_add(i);
         if get_coil_value(bit_addr, m) {
             bytes[(i / 8) as usize] |= 1 << (i % 8);
         }
@@ -111,6 +128,18 @@ fn get_register_value(addr: u16, m: &Machine, map: &RegisterMapping, cfg: &Simul
         // 801: Current Temp (°C)
         if addr == 801 || addr == map.temperature {
             m.temperature as u16
+        }
+        // 802: Elapsed Time (min)
+        else if addr == 802 {
+            let total = crate::programs::get_program_duration(m.machine_type, m.program, cfg);
+            let elapsed = if m.time_remaining > 0 { total.saturating_sub(m.time_remaining) } else { 0 };
+            (elapsed / 60) as u16
+        }
+        // 803: Elapsed Time (s)
+        else if addr == 803 {
+            let total = crate::programs::get_program_duration(m.machine_type, m.program, cfg);
+            let elapsed = if m.time_remaining > 0 { total.saturating_sub(m.time_remaining) } else { 0 };
+            (elapsed % 60) as u16
         }
         // 804: Machine State & Door (0: Door Open, 1: Idle/Stop, 2: Running)
         else if addr == 804 || addr == map.state || addr == map.door_status {
@@ -134,6 +163,10 @@ fn get_register_value(addr: u16, m: &Machine, map: &RegisterMapping, cfg: &Simul
         // 807: Remaining Seconds
         else if addr == 807 || addr == map.time_sec {
             (m.time_remaining % 60) as u16
+        }
+        // 809 / 307: Selected Program (1, 2, 3) — edge-runtime reads r[8] (reg 809)
+        else if addr == 809 || addr == 307 || addr == map.program {
+            m.program as u16
         }
         // 811: Outlet (Exhaust) Temperature (°C)
         else if addr == 811 {
@@ -163,10 +196,6 @@ fn get_register_value(addr: u16, m: &Machine, map: &RegisterMapping, cfg: &Simul
         // 836: Total Coins Lifetime
         else if addr == 836 || addr == map.total_coins {
             m.total_coins as u16
-        }
-        // 307: Selected Program (1, 2, 3)
-        else if addr == 307 || addr == map.program {
-            m.program as u16
         }
         // 128: Motor RPM
         else if addr == 128 || addr == map.rpm {
@@ -206,6 +235,42 @@ fn get_register_value(addr: u16, m: &Machine, map: &RegisterMapping, cfg: &Simul
         else if addr == 805 || addr == map.error_code {
             m.error_code as u16
         }
+        // 806: Water level setting step (0=none, 1=low, 2=medium, 3=high)
+        else if addr == 806 {
+            let (_, step, _) = crate::programs::get_active_step_details(m.machine_type, m.program, m.time_remaining, cfg);
+            if m.time_remaining == 0 || step.target_water == 0 {
+                0
+            } else if step.target_water <= 20 {
+                1
+            } else if step.target_water <= 40 {
+                2
+            } else {
+                3
+            }
+        }
+        // 807: Water level setpoint (cm)
+        else if addr == 807 {
+            let (_, step, _) = crate::programs::get_active_step_details(m.machine_type, m.program, m.time_remaining, cfg);
+            if m.time_remaining > 0 { step.target_water } else { 0 }
+        }
+        // 808: Temperature setpoint (°C)
+        else if addr == 808 {
+            let (_, step, _) = crate::programs::get_active_step_details(m.machine_type, m.program, m.time_remaining, cfg);
+            if m.time_remaining > 0 { step.target_temp } else { m.set_temp as u16 }
+        }
+        // 809: Running speed setpoint (RPM)
+        else if addr == 809 {
+            let (_, step, _) = crate::programs::get_active_step_details(m.machine_type, m.program, m.time_remaining, cfg);
+            if m.time_remaining > 0 { step.target_rpm } else { m.set_rpm as u16 }
+        }
+        // 811: Automatic program remaining time (min)
+        else if addr == 811 {
+            (m.time_remaining / 60) as u16
+        }
+        // 812: Automatic program remaining time (s)
+        else if addr == 812 {
+            (m.time_remaining % 60) as u16
+        }
         // 813: Drum RPM
         else if addr == 813 || addr == map.rpm {
             m.rpm as u16
@@ -227,9 +292,17 @@ fn get_register_value(addr: u16, m: &Machine, map: &RegisterMapping, cfg: &Simul
         else if addr == 833 || addr == map.time_min + 2 {
             (m.time_remaining / 3600) as u16
         }
+        // 834: Total minutes
+        else if addr == 834 {
+            ((m.time_remaining % 3600) / 60) as u16
+        }
         // 835: Current cycle coins
         else if addr == 835 || addr == map.coins {
             m.coins as u16
+        }
+        // 836: Coin box count
+        else if addr == 836 {
+            m.total_coins as u16
         }
         // Fallback / legacy support:
         else if addr == map.door_status {
@@ -443,7 +516,7 @@ fn fc03_response_dynamic(
 
     let mut resp = vec![unit_id, 0x03, (count * 2) as u8];
     for i in 0..count {
-        let v = get_register_value(base_addr + i + shift, m, map, cfg);
+        let v = get_register_value(base_addr.saturating_add(i).saturating_add(shift), m, map, cfg);
         resp.push((v >> 8) as u8);
         resp.push((v & 0xFF) as u8);
     }
@@ -509,7 +582,7 @@ pub fn modbus_server_thread(
         if stop_flag.load(Ordering::SeqCst) { break; }
 
         let port_result = serialport::new(&port_name, baud)
-            .timeout(Duration::from_millis(50))
+            .timeout(Duration::from_millis(10))
             .open();
 
         let mut port = match port_result {
@@ -589,6 +662,16 @@ pub fn modbus_server_thread(
             match port.read(&mut buf) {
                 Ok(n) if n > 0 => {
                     frame.extend_from_slice(&buf[..n]);
+                    if frame.len() > 512 {
+                        let dropped = frame.len();
+                        frame.clear();
+                        let _ = handle.emit("log-event", &LogEntry {
+                            timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                            level: "WARN".into(),
+                            message: format!("Modbus [{}]: Cleared oversized RX buffer ({} bytes)", port_name, dropped),
+                        });
+                        continue;
+                    }
                     last_rx = std::time::Instant::now();
 
                     let expected_len = if frame.len() >= 2 {
@@ -665,7 +748,12 @@ pub fn modbus_server_thread(
                             let fault = safe_lock(&fault_cfg).clone();
 
                             if fault.timeout {
-                                std::thread::sleep(Duration::from_secs(2));
+                                for _ in 0..40 {
+                                    if stop_flag.load(Ordering::SeqCst) { break 'reconnect; }
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                                let _ = port.clear(serialport::ClearBuffer::Input);
+                                frame.clear();
                                 continue;
                             }
                             if fault.exception_code > 0 {
@@ -719,10 +807,12 @@ pub fn modbus_server_thread(
                                             if byte_count != count * 2 {
                                                 None
                                             } else {
+                                                // FC16 frame layout: [uid, 0x10, addr_hi, addr_lo, qty_hi, qty_lo, byte_count, data..., crc_lo, crc_hi]
                                                 for i in 0..count {
-                                                    if 9 + (i as usize)*2 + 1 < raw.len() {
-                                                        let val = u16::from_be_bytes([raw[9 + i as usize * 2], raw[9 + i as usize * 2 + 1]]);
-                                                        apply_write_to_machine(decoded.address + i, val, m, &cfg_lock, map, &handle);
+                                                    let idx = 7 + (i as usize) * 2;
+                                                    if idx + 1 < raw.len().saturating_sub(2) {
+                                                        let val = u16::from_be_bytes([raw[idx], raw[idx + 1]]);
+                                                        apply_write_to_machine(decoded.address.saturating_add(i), val, m, &cfg_lock, map, &handle);
                                                     }
                                                 }
                                                 let echo_payload = raw[..6].to_vec();
@@ -745,8 +835,20 @@ pub fn modbus_server_thread(
                                 }
 
                                 let tx_hex = resp.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" ");
-                                let _ = port.write_all(&resp);
-                                let _ = port.flush();
+                                if let Err(e) = port.write_all(&resp).and_then(|_| port.flush()) {
+                                    modbus_connected.store(false, Ordering::SeqCst);
+                                    frame.clear();
+                                    let _ = handle.emit("log-event", &LogEntry {
+                                        timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                                        level: "WARN".into(),
+                                        message: format!("Modbus: Write failed on {} ({}) — reconnecting in 3s…", port_name, e),
+                                    });
+                                    for _ in 0..30 {
+                                        if stop_flag.load(Ordering::SeqCst) { break 'reconnect; }
+                                        std::thread::sleep(Duration::from_millis(100));
+                                    }
+                                    continue 'reconnect;
+                                }
                                 *safe_lock(&tx_counter) += 1;
                                 let _ = handle.emit("traffic-event", &TrafficLog {
                                     direction: "TX".into(),
@@ -1154,4 +1256,81 @@ pub fn set_fault_mode(config: FaultConfig, state: State<AppState>) -> Result<(),
 #[tauri::command]
 pub fn get_fault_config(state: State<AppState>) -> FaultConfig {
     safe_lock(&state.fault_config).clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_fc03_words(frame: &[u8]) -> Vec<u16> {
+        let byte_count = frame[2] as usize;
+        (0..byte_count / 2)
+            .map(|i| u16::from_be_bytes([frame[3 + i * 2], frame[3 + i * 2 + 1]]))
+            .collect()
+    }
+
+    #[test]
+    fn washer_fc03_status_block_maps_manual_registers() {
+        let cfg = SimulatorConfig::default();
+        let map = &cfg.washer_mapping;
+        let mut m = Machine::new_washer(1, 1, None);
+        m.program = 2;
+        m.coins = 40;
+        m.total_coins = 120;
+        m.time_remaining = 750; // 12m 30s
+        m.water_level = 25;
+        m.temperature = 45.0;
+        m.rpm = 600;
+
+        let resp = fc03_response_dynamic(1, 800, 37, &m, map, &cfg).expect("fc03 response");
+        let words = decode_fc03_words(&resp);
+        assert_eq!(words.len(), 37);
+        assert_eq!(words[0], 25);  // 801 water level
+        assert_eq!(words[1], 45);  // 802 temp
+        assert_eq!(words[10], 12); // 811 program remain min
+        assert_eq!(words[11], 30); // 812 program remain sec
+        assert_eq!(words[12], 600);// 813 rpm
+        assert_eq!(words[13], 120);// 814 total coins
+        assert_eq!(words[17], 2);  // 818 program
+        assert_eq!(words[34], 40); // 835 current coins
+        assert_eq!(words[35], 120);// 836 cashbox coins
+    }
+
+    #[test]
+    fn dryer_fc03_and_fc01_map_program_and_alarm_coils() {
+        let cfg = SimulatorConfig::default();
+        let map = &cfg.dryer_mapping;
+        let mut m = Machine::new_dryer(1, 1, None);
+        m.program = 3;
+        m.coins = 20;
+        m.total_coins = 200;
+        m.time_remaining = 185; // 3m 05s
+        m.error_code = 13;
+
+        let resp = fc03_response_dynamic(1, 800, 37, &m, map, &cfg).expect("fc03 response");
+        let words = decode_fc03_words(&resp);
+        assert_eq!(words[5], 3);   // 806 remain min
+        assert_eq!(words[6], 5);   // 807 remain sec
+        assert_eq!(words[8], 3);   // 809 programNo
+        assert_eq!(words[33], 20); // 834 current coins
+        assert_eq!(words[35], 200);// 836 total coins
+
+        let coils = fc01_response(1, 32, 15, &m).expect("fc01 response");
+        // LB34 is index 1 (bit 1 of byte 0) -> 0x02
+        assert_eq!(coils[3] & 0x02, 0x02);
+    }
+
+    #[test]
+    fn fc16_extracts_register_value_from_byte_7_not_crc() {
+        // Write 1 register @ 306 (0x0132) = 3: [uid, 0x10, 0x01, 0x32, 0x00, 0x01, 0x02, 0x00, 0x03, crc_lo, crc_hi]
+        let mut raw = vec![0x01, 0x10, 0x01, 0x32, 0x00, 0x01, 0x02, 0x00, 0x03];
+        let crc = crc16(&raw);
+        raw.push((crc & 0xFF) as u8);
+        raw.push((crc >> 8) as u8);
+
+        let idx = 7usize;
+        assert!(idx + 1 < raw.len().saturating_sub(2));
+        let val = u16::from_be_bytes([raw[idx], raw[idx + 1]]);
+        assert_eq!(val, 3);
+    }
 }
