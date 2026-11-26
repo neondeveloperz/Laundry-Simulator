@@ -177,26 +177,56 @@ pub fn stop_machine(machine_id: u32, state: State<AppState>) -> Result<Machine, 
 
 #[tauri::command]
 pub fn advance_state(machine_id: u32, state: State<AppState>) -> Result<Machine, String> {
+    use crate::programs::{get_active_step_details, get_program_steps};
+
     let mut m = safe_lock(&state.machines);
+    let cfg = safe_lock(&state.config);
     let machine = m.iter_mut().find(|m| m.id == machine_id).ok_or("Machine not found")?;
     let old = format!("{:?}", machine.state);
 
-    if machine.machine_type == MachineType::Washer {
-        machine.state = match machine.state {
-            MachineState::Filling   => { machine.rpm = 30;   machine.time_remaining = 20*60; MachineState::Washing }
-            MachineState::Washing   => { machine.water_level = 40; machine.time_remaining = 10*60; MachineState::Rinsing }
-            MachineState::Rinsing   => { machine.water_level = 0; machine.rpm = 1200; machine.time_remaining = 5*60; MachineState::Spinning }
-            MachineState::Spinning  => { machine.rpm = 0; machine.door_status = 2; machine.time_remaining = 0; MachineState::Completed }
-            MachineState::Completed => MachineState::Idle,
-            _ => return Ok(machine.clone()),
-        };
-    } else {
-        machine.state = match machine.state {
-            MachineState::Drying    => { machine.temperature = 25.0; machine.door_status = 2; machine.time_remaining = 0; MachineState::Completed }
-            MachineState::Completed => MachineState::Idle,
-            _ => return Ok(machine.clone()),
-        };
+    if machine.state == MachineState::Completed {
+        machine.state = MachineState::Idle;
+        machine.current_step = 0;
+        state.emit_log("INFO", &format!("User: Advanced machine #{} {} → {:?}", machine_id, old, machine.state));
+        return Ok(machine.clone());
     }
+
+    if matches!(machine.state, MachineState::Idle | MachineState::Error) || machine.time_remaining == 0 {
+        return Ok(machine.clone());
+    }
+
+    let steps = get_program_steps(machine.machine_type, machine.program, &cfg);
+    let (step_idx, _, _) = get_active_step_details(machine.machine_type, machine.program, machine.time_remaining, &cfg);
+
+    if step_idx + 1 < steps.len() {
+        let next_idx = step_idx + 1;
+        let next_step = &steps[next_idx];
+        let next_remaining: u32 = steps[next_idx..].iter().map(|s| s.duration_mins * 60).sum();
+        machine.time_remaining = next_remaining;
+        machine.current_step = next_idx as u8;
+
+        let name_lower = next_step.name.to_lowercase();
+        if name_lower.contains("fill") {
+            machine.state = MachineState::Filling;
+        } else if name_lower.contains("wash") || name_lower.contains("soak") || name_lower.contains("pre") {
+            machine.state = MachineState::Washing;
+        } else if name_lower.contains("rinse") {
+            machine.state = MachineState::Rinsing;
+        } else if name_lower.contains("spin") {
+            machine.state = MachineState::Spinning;
+        } else if name_lower.contains("dry") || name_lower.contains("heat") || name_lower.contains("cool") {
+            machine.state = MachineState::Drying;
+        }
+    } else {
+        machine.state = MachineState::Completed;
+        machine.current_step = 0;
+        machine.rpm = 0;
+        machine.water_level = 0;
+        machine.temperature = 25.0;
+        machine.door_status = 2;
+        machine.time_remaining = 0;
+    }
+
     state.emit_log("INFO", &format!("User: Advanced machine #{} {} → {:?}", machine_id, old, machine.state));
     Ok(machine.clone())
 }

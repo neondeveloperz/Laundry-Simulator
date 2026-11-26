@@ -50,36 +50,42 @@ pub fn get_default_steps(machine_type: MachineType, duration_mins: u32) -> Vec<P
 
 pub fn get_default_steps_for_program(machine_type: MachineType, program: u8, duration_mins: u32) -> Vec<ProgramStep> {
     match machine_type {
-        MachineType::Washer => vec![
-            ProgramStep {
-                name: "Filling".into(),
-                duration_mins: (duration_mins * 30 / 100).max(1),
-                target_water: 100,
-                target_temp: 30,
-                target_rpm: 0,
-            },
-            ProgramStep {
-                name: "Washing".into(),
-                duration_mins: (duration_mins * 45 / 100).max(1),
-                target_water: 80,
-                target_temp: 40,
-                target_rpm: 50,
-            },
-            ProgramStep {
-                name: "Rinsing".into(),
-                duration_mins: (duration_mins * 15 / 100).max(1),
-                target_water: 50,
-                target_temp: 25,
-                target_rpm: 70,
-            },
-            ProgramStep {
-                name: "Spinning".into(),
-                duration_mins: (duration_mins * 10 / 100).max(1),
-                target_water: 0,
-                target_temp: 25,
-                target_rpm: 1200,
-            },
-        ],
+        MachineType::Washer => {
+            let fill = (duration_mins * 30 / 100).max(1);
+            let wash = (duration_mins * 45 / 100).max(1);
+            let rinse = (duration_mins * 15 / 100).max(1);
+            let spin = duration_mins.saturating_sub(fill + wash + rinse).max(1);
+            vec![
+                ProgramStep {
+                    name: "Filling".into(),
+                    duration_mins: fill,
+                    target_water: 100,
+                    target_temp: 30,
+                    target_rpm: 0,
+                },
+                ProgramStep {
+                    name: "Washing".into(),
+                    duration_mins: wash,
+                    target_water: 80,
+                    target_temp: 40,
+                    target_rpm: 50,
+                },
+                ProgramStep {
+                    name: "Rinsing".into(),
+                    duration_mins: rinse,
+                    target_water: 50,
+                    target_temp: 25,
+                    target_rpm: 70,
+                },
+                ProgramStep {
+                    name: "Spinning".into(),
+                    duration_mins: spin,
+                    target_water: 0,
+                    target_temp: 25,
+                    target_rpm: 1200,
+                },
+            ]
+        }
         MachineType::Dryer => {
             let target_temp = match program {
                 1 => 50,
@@ -87,17 +93,19 @@ pub fn get_default_steps_for_program(machine_type: MachineType, program: u8, dur
                 3 => 75,
                 _ => 65,
             };
+            let dry = (duration_mins * 85 / 100).max(1);
+            let cool = duration_mins.saturating_sub(dry).max(1);
             vec![
                 ProgramStep {
                     name: "Drying".into(),
-                    duration_mins: (duration_mins * 85 / 100).max(1),
+                    duration_mins: dry,
                     target_water: 0,
                     target_temp,
                     target_rpm: 50,
                 },
                 ProgramStep {
                     name: "Cool Down".into(),
-                    duration_mins: (duration_mins * 15 / 100).max(1),
+                    duration_mins: cool,
                     target_water: 0,
                     target_temp: 25,
                     target_rpm: 40,
