@@ -56,8 +56,10 @@
 
 ---
 
-## 3. การปรับปรุงความเสถียร (Serial / Modbus RTU Server)
+## 3. การปรับปรุงความเสถียร (Serial / Modbus RTU & TCP Server)
 
+- **รองรับ Modbus TCP (`tcp://host:port`)**: เพิ่มโหมด `tcp://0.0.0.0:5020` / `tcp://0.0.0.0:5021` ใน `modbus_server_thread` (ใช้ helper `build_modbus_pdu_response` ร่วมกับ Serial RTU) สำหรับทดสอบร่วมกับ Node-RED / Docker บน macOS โดยไม่ต้องใช้ PTY (`serialport-rs` คืน `ENOTTY` บน macOS PTY)
+- **กรองเครื่องปลายทางตาม `machine_filter` ทุกพอร์ต**: แก้ `find_target_machine_idx` ให้ตรวจ `washers_only` / `dryers_only` / `custom` แม้เครื่องซักและเครื่องอบใช้ `unit_id` ซ้ำกัน (`1`, `2`) และตั้ง `port: null`
 - **ลด Serial Read Timeout** จาก `50ms` เป็น `10ms`: จับขอบเขต inter-frame silence (>5ms) และหยุด thread ตาม `stop_flag` ได้เร็วขึ้น
 - **จำกัดขนาด RX Buffer**: ล้าง buffer พร้อมแจ้งเตือนเมื่อสะสมเกิน `512` bytes จาก noise บนสาย
 - **ตรวจ Error ตอน Write / Flush**: เมื่อ `port.write_all` หรือ `port.flush` ล้มเหลว จะเปลี่ยนสถานะเป็น disconnected, ล้าง buffer และเข้า loop reconnect อัตโนมัติ (3 วินาที)
@@ -78,3 +80,4 @@ cd src-tauri && cargo test
 - `washer_fc03_status_block_maps_manual_registers`
 - `dryer_fc03_and_fc01_map_program_and_alarm_coils`
 - `fc16_extracts_register_value_from_byte_7_not_crc`
+- `target_idx_respects_machine_filter_when_washer_and_dryer_share_unit_id`
