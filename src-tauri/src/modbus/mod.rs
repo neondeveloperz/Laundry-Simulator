@@ -76,27 +76,14 @@ fn get_coil_value(bit_addr: u16, m: &Machine) -> bool {
             16 | 17 => !matches!(m.state, MachineState::Idle | MachineState::Completed),
             // LB18: Main Alarm Flag (0=Normal, 1=Alarm)
             18 | 19 => m.error_code > 0,
-            // LB33: Communication Station Not Connect
-            32 => m.error_code == 33,
-            // LB34: Emergency Stop (error_code 13 or 34)
-            33 | 34 => m.error_code == 13 || m.error_code == 34,
-            // LB35: Motor Overload
-            35 => m.error_code == 2 || m.error_code == 35,
-            // LB36: Electrical Overheat
-            36 => m.error_code == 3 || m.error_code == 36,
-            // LB37: Air Outlet Temp Overheat (error_code 1 or 37)
-            37 => m.error_code == 1 || m.error_code == 37,
-            // LB38..LB47: Sensor / Flame / Fan Door Alarms
-            38 => m.error_code == 38,
-            39 => m.error_code == 39,
-            40 => m.error_code == 40,
-            41 => m.error_code == 41,
-            42 => m.error_code == 4 || m.error_code == 42,
-            43 => m.error_code == 43,
-            44 => m.error_code == 44,
-            45 => m.error_code == 45,
-            46 => m.error_code == 46,
-            47 => m.error_code == 47,
+            // LB33..LB47 (1-based LB numbers; fc01_response shifts 0-based start=32 by +1)
+            33 => m.error_code == 33, // Communication station not connected
+            34 => m.error_code == 13 || m.error_code == 34, // Emergency stop
+            35 => m.error_code == 2 || m.error_code == 35, // Motor overload
+            36 => m.error_code == 3 || m.error_code == 36, // Over-temperature
+            37 => m.error_code == 1 || m.error_code == 37, // Air outlet over-temperature
+            42 => m.error_code == 4 || m.error_code == 42, // Flame failure
+            38..=47 => m.error_code == bit_addr as u32,
             _ => false,
         }
     }
@@ -109,8 +96,10 @@ fn fc01_response(unit_id: u8, start: u16, count: u16, m: &Machine) -> Option<Vec
     let byte_count = ((count + 7) / 8) as usize;
     let mut resp = vec![unit_id, 0x01, byte_count as u8];
     let mut bytes = vec![0u8; byte_count];
+    // If master requested 32 (0-based for LB33), shift +1 to 1-based LB33..LB47
+    let shift = if start == 32 { 1 } else { 0 };
     for i in 0..count {
-        let bit_addr = start.saturating_add(i);
+        let bit_addr = start.saturating_add(i).saturating_add(shift);
         if get_coil_value(bit_addr, m) {
             bytes[(i / 8) as usize] |= 1 << (i % 8);
         }
@@ -231,9 +220,15 @@ fn get_register_value(addr: u16, m: &Machine, map: &RegisterMapping, cfg: &Simul
             let (_, _, step_remain) = crate::programs::get_active_step_details(m.machine_type, m.program, m.time_remaining, cfg);
             (step_remain % 60) as u16
         }
-        // 805: Error Code (0=normal, 1-156)
+        // 805: Error / Prompt Code (0=normal, 1-156; 136=Door open/abnormal per KH18070HSE)
         else if addr == 805 || addr == map.error_code {
-            m.error_code as u16
+            if m.error_code > 0 {
+                m.error_code as u16
+            } else if m.door_status == 1 {
+                136
+            } else {
+                0
+            }
         }
         // 806: Water level setting step (0=none, 1=low, 2=medium, 3=high)
         else if addr == 806 {
@@ -565,6 +560,243 @@ fn decode_modbus_pdu(frame: &[u8], port_name: Option<&str>) -> Option<ModbusFram
 // SERVER BACKGROUND THREAD
 // ============================================================
 
+fn machine_matches_filter(m: &Machine, port_name: &str, filter: &PortMachineFilter) -> bool {
+    let port_ok = m.port.is_none() || m.port.as_deref() == Some(port_name);
+    if !port_ok {
+        return false;
+    }
+    match filter {
+        PortMachineFilter::All => true,
+        PortMachineFilter::WashersOnly => m.machine_type == MachineType::Washer,
+        PortMachineFilter::DryersOnly => m.machine_type == MachineType::Dryer,
+        PortMachineFilter::Custom(ids) => ids.contains(&m.unit_id),
+    }
+}
+
+fn find_target_machine_idx(
+    machines: &[Machine],
+    unit_id: u8,
+    port_name: &str,
+    filter: &PortMachineFilter,
+) -> Option<usize> {
+    machines
+        .iter()
+        .position(|m| m.unit_id == unit_id && m.port.as_deref() == Some(port_name) && machine_matches_filter(m, port_name, filter))
+        .or_else(|| {
+            machines
+                .iter()
+                .position(|m| m.unit_id == unit_id && m.port.is_none() && machine_matches_filter(m, port_name, filter))
+        })
+}
+
+fn build_modbus_pdu_response(
+    pdu: &[u8],
+    port_name: &str,
+    machine_filter: &PortMachineFilter,
+    machines: &Arc<Mutex<Vec<Machine>>>,
+    config: &Arc<Mutex<SimulatorConfig>>,
+    fault_cfg: &Arc<Mutex<FaultConfig>>,
+    stop_flag: &Arc<AtomicBool>,
+    handle: &AppHandle,
+) -> Option<(u8, Vec<u8>)> {
+    let unit_id = *pdu.first()?;
+    let fc = *pdu.get(1)?;
+    let addr = u16::from_be_bytes([*pdu.get(2)?, *pdu.get(3)?]);
+    let qty = u16::from_be_bytes([*pdu.get(4)?, *pdu.get(5)?]);
+
+    let is_machine_allowed = {
+        let m_lock = safe_lock(machines);
+        m_lock
+            .iter()
+            .any(|m| m.unit_id == unit_id && machine_matches_filter(m, port_name, machine_filter))
+    };
+
+    if !is_machine_allowed {
+        return None;
+    }
+
+    if let Some(decoded) = decode_modbus_pdu(pdu, Some(port_name)) {
+        let _ = handle.emit("modbus-frame", &decoded);
+    }
+
+    let fault = safe_lock(fault_cfg).clone();
+    if fault.timeout {
+        for _ in 0..40 {
+            if stop_flag.load(Ordering::SeqCst) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return None;
+    }
+    if fault.exception_code > 0 {
+        return Some((fc, vec![unit_id, 0x80 | fc, fault.exception_code]));
+    }
+
+    let mut m_lock = safe_lock(machines);
+    let cfg_lock = safe_lock(config);
+    let target_idx = find_target_machine_idx(&m_lock, unit_id, port_name, machine_filter);
+
+    let m = target_idx.map(|idx| &mut m_lock[idx])?;
+    let map = match m.machine_type {
+        MachineType::Washer => &cfg_lock.washer_mapping,
+        MachineType::Dryer => &cfg_lock.dryer_mapping,
+    };
+
+    let rtu_with_crc = match fc {
+        0x01 | 0x02 => fc01_response(unit_id, addr, qty, m),
+        0x03 | 0x04 => fc03_response_dynamic(unit_id, addr, qty, m, map, &cfg_lock),
+        0x05 => {
+            apply_coil_write_to_machine(addr, qty, m, &cfg_lock, map, handle);
+            Some(vec![unit_id, fc, pdu[2], pdu[3], pdu[4], pdu[5], 0, 0])
+        }
+        0x06 => {
+            apply_write_to_machine(addr, qty, m, &cfg_lock, map, handle);
+            Some(vec![unit_id, fc, pdu[2], pdu[3], pdu[4], pdu[5], 0, 0])
+        }
+        0x10 => {
+            let byte_count = *pdu.get(6)? as u16;
+            if byte_count != qty * 2 {
+                None
+            } else {
+                for i in 0..qty {
+                    let idx = 7 + (i as usize) * 2;
+                    if idx + 1 < pdu.len() {
+                        let val = u16::from_be_bytes([pdu[idx], pdu[idx + 1]]);
+                        apply_write_to_machine(addr.saturating_add(i), val, m, &cfg_lock, map, handle);
+                    }
+                }
+                Some(vec![unit_id, fc, pdu[2], pdu[3], pdu[4], pdu[5], 0, 0])
+            }
+        }
+        _ => None,
+    }?;
+
+    // Strip trailing 2-byte CRC placeholder/checksum so caller can frame for RTU or TCP
+    let pdu_len = rtu_with_crc.len().saturating_sub(2);
+    Some((fc, rtu_with_crc[..pdu_len].to_vec()))
+}
+
+fn modbus_tcp_server_loop(
+    bind_addr:        &str,
+    port_name:        &str,
+    machine_filter:   &PortMachineFilter,
+    stop_flag:        &Arc<AtomicBool>,
+    machines:         &Arc<Mutex<Vec<Machine>>>,
+    config:           &Arc<Mutex<SimulatorConfig>>,
+    fault_cfg:        &Arc<Mutex<FaultConfig>>,
+    rx_counter:       &Arc<Mutex<u64>>,
+    tx_counter:       &Arc<Mutex<u64>>,
+    handle:           &AppHandle,
+    modbus_connected: &Arc<AtomicBool>,
+) {
+    use std::net::TcpListener;
+
+    let listener = match TcpListener::bind(bind_addr) {
+        Ok(l) => {
+            let _ = l.set_nonblocking(true);
+            modbus_connected.store(true, Ordering::SeqCst);
+            let _ = handle.emit("log-event", &LogEntry {
+                timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                level: "MODBUS".into(),
+                message: format!("Modbus TCP: Server listening on {}", bind_addr),
+            });
+            l
+        }
+        Err(e) => {
+            let _ = handle.emit("log-event", &LogEntry {
+                timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                level: "ERROR".into(),
+                message: format!("Modbus TCP: Failed to bind {}: {}", bind_addr, e),
+            });
+            return;
+        }
+    };
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let mf = machine_filter.clone();
+                let sf = Arc::clone(stop_flag);
+                let ms = Arc::clone(machines);
+                let cfg = Arc::clone(config);
+                let fc = Arc::clone(fault_cfg);
+                let rxc = Arc::clone(rx_counter);
+                let txc = Arc::clone(tx_counter);
+                let h = handle.clone();
+                let pn = port_name.to_string();
+
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut mbap = [0u8; 6];
+                    while !sf.load(Ordering::SeqCst) {
+                        match stream.read_exact(&mut mbap) {
+                            Ok(()) => {
+                                let tx_id = u16::from_be_bytes([mbap[0], mbap[1]]);
+                                let proto_id = u16::from_be_bytes([mbap[2], mbap[3]]);
+                                let length = u16::from_be_bytes([mbap[4], mbap[5]]) as usize;
+                                if proto_id != 0 || length < 2 || length > 260 {
+                                    break;
+                                }
+                                let mut pdu = vec![0u8; length];
+                                if stream.read_exact(&mut pdu).is_err() {
+                                    break;
+                                }
+                                *safe_lock(&rxc) += 1;
+                                let rx_hex = pdu.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" ");
+                                let _ = h.emit("traffic-event", &TrafficLog {
+                                    direction: "RX".into(),
+                                    hex: rx_hex,
+                                    timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                                    port: Some(pn.clone()),
+                                });
+
+                                if let Some((func_code, resp_pdu)) =
+                                    build_modbus_pdu_response(&pdu, &pn, &mf, &ms, &cfg, &fc, &sf, &h)
+                                {
+                                    let len_bytes = (resp_pdu.len() as u16).to_be_bytes();
+                                    let mut tcp_resp = Vec::with_capacity(6 + resp_pdu.len());
+                                    tcp_resp.extend_from_slice(&tx_id.to_be_bytes());
+                                    tcp_resp.extend_from_slice(&[0, 0, len_bytes[0], len_bytes[1]]);
+                                    tcp_resp.extend_from_slice(&resp_pdu);
+
+                                    if stream.write_all(&tcp_resp).and_then(|_| stream.flush()).is_err() {
+                                        break;
+                                    }
+                                    *safe_lock(&txc) += 1;
+                                    let tx_hex = resp_pdu.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" ");
+                                    let _ = h.emit("traffic-event", &TrafficLog {
+                                        direction: "TX".into(),
+                                        hex: tx_hex,
+                                        timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+                                        port: Some(pn.clone()),
+                                    });
+                                    if matches!(func_code, 0x05 | 0x06 | 0x10) {
+                                        let _ = h.emit("machines-updated", ());
+                                    }
+                                }
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+    modbus_connected.store(false, Ordering::SeqCst);
+}
+
 pub fn modbus_server_thread(
     port_name:        String,
     baud:             u32,
@@ -578,6 +810,27 @@ pub fn modbus_server_thread(
     handle:           AppHandle,
     modbus_connected: Arc<AtomicBool>,
 ) {
+    if let Some(bind_addr) = port_name.strip_prefix("tcp://") {
+        modbus_tcp_server_loop(
+            bind_addr,
+            &port_name,
+            &machine_filter,
+            &stop_flag,
+            &machines,
+            &config,
+            &fault_cfg,
+            &rx_counter,
+            &tx_counter,
+            &handle,
+            &modbus_connected,
+        );
+        let _ = handle.emit("log-event", &LogEntry {
+            timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+            level: "MODBUS".into(),
+            message: format!("Modbus: Server stopped on {}", port_name),
+        });
+        return;
+    }
     'reconnect: loop {
         if stop_flag.load(Ordering::SeqCst) { break; }
 
@@ -770,14 +1023,7 @@ pub fn modbus_server_thread(
                             let response: Option<Vec<u8>> = {
                                 let mut m_lock  = safe_lock(&machines);
                                 let cfg_lock    = safe_lock(&config);
-                                // Priority: Find machine dedicated specifically to this port first; if not found, find machine on All Ports
-                                let target_idx = m_lock.iter().position(|m| {
-                                    m.unit_id == decoded.unit_id && m.port.as_deref() == Some(&port_name)
-                                }).or_else(|| {
-                                    m_lock.iter().position(|m| {
-                                        m.unit_id == decoded.unit_id && m.port.is_none()
-                                    })
-                                });
+                                let target_idx = find_target_machine_idx(&m_lock, decoded.unit_id, &port_name, &machine_filter);
 
                                 let machine = target_idx.map(|idx| &mut m_lock[idx]);
 
@@ -909,6 +1155,7 @@ pub fn start_port_server_internal(
     handle: AppHandle,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
+    let port = port.trim().to_string();
 
     let mut workers = safe_lock(&state.modbus_workers);
     if let Some(existing) = workers.get(&port) {
@@ -1294,6 +1541,12 @@ mod tests {
         assert_eq!(words[17], 2);  // 818 program
         assert_eq!(words[34], 40); // 835 current coins
         assert_eq!(words[35], 120);// 836 cashbox coins
+        assert_eq!(words[4], 0);   // 805 door closed -> 0
+
+        m.door_status = 1; // Opened
+        let open_resp = fc03_response_dynamic(1, 800, 37, &m, map, &cfg).expect("fc03 open");
+        let open_words = decode_fc03_words(&open_resp);
+        assert_eq!(open_words[4], 136); // 805 door open -> 136
     }
 
     #[test]
@@ -1332,5 +1585,21 @@ mod tests {
         assert!(idx + 1 < raw.len().saturating_sub(2));
         let val = u16::from_be_bytes([raw[idx], raw[idx + 1]]);
         assert_eq!(val, 3);
+    }
+
+    #[test]
+    fn target_idx_respects_machine_filter_when_washer_and_dryer_share_unit_id() {
+        let machines = vec![
+            Machine::new_washer(1, 1, None),
+            Machine::new_dryer(2, 1, None),
+        ];
+        assert_eq!(
+            find_target_machine_idx(&machines, 1, "tcp://0.0.0.0:5020", &PortMachineFilter::WashersOnly),
+            Some(0)
+        );
+        assert_eq!(
+            find_target_machine_idx(&machines, 1, "tcp://0.0.0.0:5021", &PortMachineFilter::DryersOnly),
+            Some(1)
+        );
     }
 }
