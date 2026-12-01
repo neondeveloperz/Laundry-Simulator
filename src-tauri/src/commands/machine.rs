@@ -175,28 +175,25 @@ pub fn stop_machine(machine_id: u32, state: State<AppState>) -> Result<Machine, 
     Ok(machine.clone())
 }
 
-#[tauri::command]
-pub fn advance_state(machine_id: u32, state: State<AppState>) -> Result<Machine, String> {
+/// Advances a running machine to the next program step (or finishes the cycle on the final step).
+/// Shared between the UI "Next Step" button and Modbus `4X304` (PDU 303) `ADVANCE` writes.
+pub fn advance_machine_step(machine: &mut Machine, cfg: &crate::types::SimulatorConfig) -> Option<(String, String)> {
     use crate::programs::{get_active_step_details, get_program_steps};
 
-    let mut m = safe_lock(&state.machines);
-    let cfg = safe_lock(&state.config);
-    let machine = m.iter_mut().find(|m| m.id == machine_id).ok_or("Machine not found")?;
     let old = format!("{:?}", machine.state);
 
     if machine.state == MachineState::Completed {
         machine.state = MachineState::Idle;
         machine.current_step = 0;
-        state.emit_log("INFO", &format!("User: Advanced machine #{} {} → {:?}", machine_id, old, machine.state));
-        return Ok(machine.clone());
+        return Some((old, format!("{:?}", machine.state)));
     }
 
     if matches!(machine.state, MachineState::Idle | MachineState::Error) || machine.time_remaining == 0 {
-        return Ok(machine.clone());
+        return None;
     }
 
-    let steps = get_program_steps(machine.machine_type, machine.program, &cfg);
-    let (step_idx, _, _) = get_active_step_details(machine.machine_type, machine.program, machine.time_remaining, &cfg);
+    let steps = get_program_steps(machine.machine_type, machine.program, cfg);
+    let (step_idx, _, _) = get_active_step_details(machine.machine_type, machine.program, machine.time_remaining, cfg);
 
     if step_idx + 1 < steps.len() {
         let next_idx = step_idx + 1;
@@ -210,13 +207,14 @@ pub fn advance_state(machine_id: u32, state: State<AppState>) -> Result<Machine,
             machine.state = MachineState::Filling;
         } else if name_lower.contains("wash") || name_lower.contains("soak") || name_lower.contains("pre") {
             machine.state = MachineState::Washing;
-        } else if name_lower.contains("rinse") {
+        } else if name_lower.contains("rins") {
             machine.state = MachineState::Rinsing;
         } else if name_lower.contains("spin") {
             machine.state = MachineState::Spinning;
         } else if name_lower.contains("dry") || name_lower.contains("heat") || name_lower.contains("cool") {
             machine.state = MachineState::Drying;
         }
+        Some((old, format!("{:?} ({})", machine.state, next_step.name)))
     } else {
         machine.state = MachineState::Completed;
         machine.current_step = 0;
@@ -225,9 +223,19 @@ pub fn advance_state(machine_id: u32, state: State<AppState>) -> Result<Machine,
         machine.temperature = 25.0;
         machine.door_status = 2;
         machine.time_remaining = 0;
+        Some((old, format!("{:?}", machine.state)))
     }
+}
 
-    state.emit_log("INFO", &format!("User: Advanced machine #{} {} → {:?}", machine_id, old, machine.state));
+#[tauri::command]
+pub fn advance_state(machine_id: u32, state: State<AppState>) -> Result<Machine, String> {
+    let mut m = safe_lock(&state.machines);
+    let cfg = safe_lock(&state.config);
+    let machine = m.iter_mut().find(|m| m.id == machine_id).ok_or("Machine not found")?;
+
+    if let Some((old, new)) = advance_machine_step(machine, &cfg) {
+        state.emit_log("INFO", &format!("User: Advanced machine #{} {} → {}", machine_id, old, new));
+    }
     Ok(machine.clone())
 }
 

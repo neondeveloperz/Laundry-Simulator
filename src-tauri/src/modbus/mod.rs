@@ -111,6 +111,15 @@ fn fc01_response(unit_id: u8, start: u16, count: u16, m: &Machine) -> Option<Vec
     Some(resp)
 }
 
+/// Factory coin pulse value in THB (Dryer param 61 / Richimo standard: 1 coin = 10 THB).
+/// `Machine.coins` and `Machine.total_coins` are stored in THB for the UI, while Modbus
+/// registers (`4X306`, `5X814`, `5X834`, `5X835`, `5X836`) carry coin counts per the manuals.
+const COIN_VALUE_THB: u32 = 10;
+
+fn thb_to_coins_u16(thb: u32) -> u16 {
+    (thb / COIN_VALUE_THB).min(u16::MAX as u32) as u16
+}
+
 fn get_register_value(addr: u16, m: &Machine, map: &RegisterMapping, cfg: &SimulatorConfig) -> u16 {
     if m.machine_type == crate::types::MachineType::Dryer {
         // Dryer custom mapping (KH28050HSA / Standard)
@@ -130,14 +139,17 @@ fn get_register_value(addr: u16, m: &Machine, map: &RegisterMapping, cfg: &Simul
             let elapsed = if m.time_remaining > 0 { total.saturating_sub(m.time_remaining) } else { 0 };
             (elapsed % 60) as u16
         }
-        // 804: Machine State & Door (0: Door Open, 1: Idle/Stop, 2: Running)
+        // 804: Machine State & Door (KH28050HSA: 0=Door Open, 1=Standby/Idle, 2=Drying, 3=Cool Down, 4=Finish)
         else if addr == 804 || addr == map.state || addr == map.door_status {
             if m.door_status == 1 {
                 0 // Door open
-            } else if matches!(m.state, crate::types::MachineState::Idle | crate::types::MachineState::Completed) {
+            } else if m.state == crate::types::MachineState::Idle {
                 1 // Idle / Standby
+            } else if m.state == crate::types::MachineState::Completed {
+                4 // Finish (cycle completed, awaiting return to idle)
             } else {
-                2 // Running
+                let (step_idx, _, _) = crate::programs::get_active_step_details(m.machine_type, m.program, m.time_remaining, cfg);
+                if step_idx >= 1 { 3 } else { 2 } // 2 = Drying, 3 = Cool Down
             }
         }
         // 805: Target / Set Temperature (°C)
@@ -174,17 +186,17 @@ fn get_register_value(addr: u16, m: &Machine, map: &RegisterMapping, cfg: &Simul
             let (_, step, _) = crate::programs::get_active_step_details(m.machine_type, m.program, m.time_remaining, cfg);
             if m.time_remaining > 0 { step.target_temp as u16 } else { 75 }
         }
-        // 834: Current Cycle Coins
+        // 834: Current Cycle Coins (in coin count per KH28050HSA manual)
         else if addr == 834 || addr == map.coins {
-            m.coins as u16
+            thb_to_coins_u16(m.coins)
         }
-        // 835: Coins in Box
+        // 835: Coins in Box (in coin count per KH28050HSA manual)
         else if addr == 835 {
-            m.total_coins as u16
+            thb_to_coins_u16(m.total_coins)
         }
-        // 836: Total Coins Lifetime
+        // 836: Total Coins Lifetime (in coin count per KH28050HSA manual)
         else if addr == 836 || addr == map.total_coins {
-            m.total_coins as u16
+            thb_to_coins_u16(m.total_coins)
         }
         // 128: Motor RPM
         else if addr == 128 || addr == map.rpm {
@@ -270,9 +282,9 @@ fn get_register_value(addr: u16, m: &Machine, map: &RegisterMapping, cfg: &Simul
         else if addr == 813 || addr == map.rpm {
             m.rpm as u16
         }
-        // 814: Total Coins Lifetime
+        // 814: Total Coins Lifetime (in coin count per KH18070HSE manual)
         else if addr == 814 || addr == map.total_coins {
-            m.total_coins as u16
+            thb_to_coins_u16(m.total_coins)
         }
         // 818: Selected Program (1-30)
         else if addr == 818 || addr == map.program {
@@ -291,13 +303,13 @@ fn get_register_value(addr: u16, m: &Machine, map: &RegisterMapping, cfg: &Simul
         else if addr == 834 {
             ((m.time_remaining % 3600) / 60) as u16
         }
-        // 835: Current cycle coins
+        // 835: Current cycle coins (in coin count per KH18070HSE manual)
         else if addr == 835 || addr == map.coins {
-            m.coins as u16
+            thb_to_coins_u16(m.coins)
         }
-        // 836: Coin box count
+        // 836: Coin box count (in coin count per KH18070HSE manual)
         else if addr == 836 {
-            m.total_coins as u16
+            thb_to_coins_u16(m.total_coins)
         }
         // Fallback / legacy support:
         else if addr == map.door_status {
@@ -320,14 +332,22 @@ fn emit_modbus_log(handle: &AppHandle, msg: String) {
     });
 }
 
-fn apply_write_to_machine(
+/// Pure state-transition handler for Modbus register writes (FC06 / FC16).
+/// Uses 0-based PDU addresses per KH18070HSE / KH28050HSA manuals (`Reg - 1`):
+///   300 (`4X301`) = Reset alarm / mute buzzer
+///   301 (`4X302`) = Restore CUMA inverter defaults (Washer only; no-op in simulator)
+///   302 (`4X303`) = Remote start
+///   303 (`4X304`) = Remote next step (Dryer also uses this to advance to cool-down / finish)
+///   304 (`4X305`) = Remote stop (Washer only; Dryer has no `4X305`)
+///   305 (`4X306`) = Remote payment (number of coins inserted; 1 coin = COIN_VALUE_THB)
+///   306 (`4X307`) = Select program number
+fn apply_write_core(
     addr: u16,
     value: u16,
     m: &mut Machine,
     cfg: &SimulatorConfig,
     map: &RegisterMapping,
-    handle: &AppHandle,
-) {
+) -> Option<String> {
     use crate::programs::{get_program_duration, get_program_price};
     use crate::types::{MachineState, MachineType};
 
@@ -339,48 +359,42 @@ fn apply_write_to_machine(
         addr
     };
 
-    let is_reset = clean_addr == map.write_error_reset || clean_addr == 301 || clean_addr == 300 || (map.write_error_reset > 0 && clean_addr + 1 == map.write_error_reset);
-    let is_start = clean_addr == map.write_start || clean_addr == 303 || clean_addr == 302 || (map.write_start > 0 && clean_addr + 1 == map.write_start);
-    let is_advance = clean_addr == map.write_advance || clean_addr == 304 || clean_addr == 303 || (map.write_advance > 0 && clean_addr + 1 == map.write_advance);
-    let is_stop = if m.machine_type == MachineType::Dryer {
-        // Dryer stop is mapped to Advance / Finish at 304 (or 303 0-based)
-        clean_addr == map.write_stop || clean_addr == 304 || clean_addr == 303 || (map.write_stop > 0 && clean_addr + 1 == map.write_stop)
-    } else {
-        clean_addr == map.write_stop || clean_addr == 305 || clean_addr == 304 || (map.write_stop > 0 && clean_addr + 1 == map.write_stop)
-    };
-    let is_coins = clean_addr == map.write_coins || clean_addr == 306 || clean_addr == 305 || (map.write_coins > 0 && clean_addr + 1 == map.write_coins);
-    let is_prog = clean_addr == map.write_program || clean_addr == 307 || clean_addr == 306 || (map.write_program > 0 && clean_addr + 1 == map.write_program);
+    let pdu = |reg: u16| reg.saturating_sub(1);
+    let reset_pdu = pdu(map.write_error_reset);
+    let start_pdu = pdu(map.write_start);
+    let advance_pdu = pdu(map.write_advance);
+    let stop_pdu = pdu(map.write_stop);
+    let coins_pdu = pdu(map.write_coins);
+    let prog_pdu = pdu(map.write_program);
 
-    if is_reset && value == 1 {
-        m.state = MachineState::Idle;
-        m.error_code = 0;
-        m.temperature = 25.0;
-        m.door_status = 2;
-        emit_modbus_log(handle, format!("Modbus: Error reset on machine #{}", m.id));
-    } else if is_start {
+    if clean_addr == reset_pdu {
+        if value == 1 {
+            m.state = MachineState::Idle;
+            m.error_code = 0;
+            m.temperature = 25.0;
+            m.door_status = 2;
+            return Some(format!("Modbus: Error reset on machine #{}", m.id));
+        }
+        return None;
+    }
+
+    if clean_addr == start_pdu {
         if value == 1 && (m.state == MachineState::Idle || m.state == MachineState::Completed) {
             let price = get_program_price(m.machine_type, m.program, cfg);
-            // Support both direct Baht and 10-Baht pulse count (e.g. 5 or 7 pulses for 50 or 70 THB)
-            let effective_coins = if m.coins < price && m.coins * 10 >= price {
-                m.coins * 10
-            } else {
-                m.coins
-            };
-
-            if effective_coins >= price && m.door_status != 1 {
+            if m.coins >= price && m.door_status != 1 {
                 let mut duration = get_program_duration(m.machine_type, m.program, cfg);
-                let extra_coins = effective_coins - price;
+                let extra_coins = m.coins - price;
                 if m.machine_type == MachineType::Dryer && extra_coins > 0 {
                     // Dryer top-up: 10 THB = +5 minutes (300 seconds)
-                    let extra_seconds = (extra_coins / 10) * 300;
+                    let extra_seconds = (extra_coins / COIN_VALUE_THB) * 300;
                     duration += extra_seconds;
-                    m.total_coins += extra_coins;
+                    m.total_coins = m.total_coins.saturating_add(extra_coins);
                     m.coins = 0;
                 } else {
-                    m.coins = effective_coins - price;
+                    m.coins -= price;
                 }
 
-                m.total_coins += price;
+                m.total_coins = m.total_coins.saturating_add(price);
                 m.time_remaining = duration;
                 m.door_status = 3;
                 if m.machine_type == MachineType::Washer {
@@ -390,69 +404,126 @@ fn apply_write_to_machine(
                     m.state = MachineState::Drying;
                     m.temperature = 45.0;
                 }
-                emit_modbus_log(handle, format!(
+                return Some(format!(
                     "Modbus: Machine #{} STARTED (prog={}, price={}, extra_time={}s, total_time={}s)",
-                    m.id, m.program, price, if m.machine_type == MachineType::Dryer { (extra_coins / 10) * 300 } else { 0 }, duration
+                    m.id,
+                    m.program,
+                    price,
+                    if m.machine_type == MachineType::Dryer {
+                        (extra_coins / COIN_VALUE_THB) * 300
+                    } else {
+                        0
+                    },
+                    duration
                 ));
             } else {
-                // Log the reason for failure
-                let reason = if effective_coins < price {
-                    format!("insufficient coins ({} < {} required)", effective_coins, price)
+                let reason = if m.coins < price {
+                    format!("insufficient coins ({}฿ < {}฿ required)", m.coins, price)
                 } else {
                     "door is open".to_string()
                 };
-                emit_modbus_log(handle, format!(
-                    "Modbus: Machine #{} START REJECTED — {}",
-                    m.id, reason
-                ));
+                return Some(format!("Modbus: Machine #{} START REJECTED — {}", m.id, reason));
             }
         } else if value == 1 {
-            emit_modbus_log(handle, format!(
+            return Some(format!(
                 "Modbus: Machine #{} START REJECTED — state is {:?} (must be Idle or Completed)",
                 m.id, m.state
             ));
         }
-    } else if is_advance && (m.machine_type != MachineType::Dryer || !is_stop) {
-        if value == 1 && m.time_remaining > 60 {
-            m.time_remaining = m.time_remaining.saturating_sub(60);
-            emit_modbus_log(handle, format!("Modbus: Machine #{} advance -60s (remain={}s)", m.id, m.time_remaining));
+        return None;
+    }
+
+    if m.machine_type == MachineType::Dryer && (clean_addr == stop_pdu || clean_addr == advance_pdu) {
+        if value == 1 {
+            // Dryer 4X304 (PDU 303): drying -> cool-down -> finish -> return to idle
+            if let Some((old, new)) = crate::commands::machine::advance_machine_step(m, cfg) {
+                return Some(format!(
+                    "Modbus: Dryer #{} advance {} → {} (remain={}s)",
+                    m.id, old, new, m.time_remaining
+                ));
+            }
         }
-    } else if is_stop && value == 1 {
-        if m.machine_type == MachineType::Dryer && m.time_remaining > 180 {
-            // Dryer safety advance to cool down / finish
-            m.time_remaining = 60; // fast-forward to finish/cool down safely
-            emit_modbus_log(handle, format!("Modbus: Dryer #{} Stop command — fast-forwarding to Cool Down/Finish", m.id));
-        } else {
+        return None;
+    }
+
+    if m.machine_type == MachineType::Washer && clean_addr == advance_pdu {
+        if value == 1 {
+            // Washer 4X304 (PDU 303): Filling -> Washing -> Rinsing -> Spinning -> Completed -> Idle
+            if let Some((old, new)) = crate::commands::machine::advance_machine_step(m, cfg) {
+                return Some(format!(
+                    "Modbus: Machine #{} advance {} → {} (remain={}s)",
+                    m.id, old, new, m.time_remaining
+                ));
+            }
+        }
+        return None;
+    }
+
+    if m.machine_type == MachineType::Washer && clean_addr == stop_pdu {
+        if value == 1 {
             m.state = MachineState::Idle;
             m.door_status = 2;
             m.rpm = 0;
             m.water_level = 0;
             m.temperature = 25.0;
             m.time_remaining = 0;
-            emit_modbus_log(handle, format!("Modbus: Machine #{} STOPPED via write command", m.id));
+            return Some(format!("Modbus: Machine #{} STOPPED via write command", m.id));
         }
-    } else if is_coins {
-        let added_val = if value < 10 { (value as u32) * 10 } else { value as u32 };
+        return None;
+    }
+
+    if clean_addr == coins_pdu {
+        if value == 0 {
+            return None;
+        }
+        // Per KH18070HSE / KH28050HSA manuals (4X306, PDU 305): value is number of coins inserted.
+        let added_thb = (value as u32).saturating_mul(COIN_VALUE_THB);
         if m.machine_type == MachineType::Dryer && m.state == MachineState::Drying {
-            // Mid-cycle top-up while running: 10 THB = +5 minutes (300 seconds)
-            let extra_seconds = (added_val / 10) * 300;
+            // Mid-cycle top-up while running: 1 coin (10 THB) = +5 minutes (300 seconds)
+            let extra_seconds = (value as u32).saturating_mul(300);
             m.time_remaining = m.time_remaining.saturating_add(extra_seconds);
-            m.total_coins = m.total_coins.saturating_add(added_val);
-            emit_modbus_log(handle, format!("Modbus: Dryer #{} top-up +{}฿ (+{}s, remain={}s)", m.id, added_val, extra_seconds, m.time_remaining));
+            m.total_coins = m.total_coins.saturating_add(added_thb);
+            return Some(format!(
+                "Modbus: Dryer #{} top-up +{} coin(s) (+{}฿, +{}s, remain={}s)",
+                m.id, value, added_thb, extra_seconds, m.time_remaining
+            ));
         } else {
-            m.coins = m.coins.saturating_add(added_val);
-            emit_modbus_log(handle, format!("Modbus: Machine #{} coins +{} (total={})", m.id, added_val, m.coins));
+            m.coins = m.coins.saturating_add(added_thb);
+            return Some(format!(
+                "Modbus: Machine #{} coins +{} coin(s) (+{}฿, total={}฿)",
+                m.id, value, added_thb, m.coins
+            ));
         }
-    } else if is_prog && (1..=30).contains(&value) {
-        m.program = value as u8;
-        emit_modbus_log(handle, format!("Modbus: Machine #{} program set to {}", m.id, value));
-    } else {
-        emit_modbus_log(handle, format!(
-            "Modbus: Machine #{} — unhandled write reg {} = {} (no matching mapping)",
-            m.id, clean_addr, value
+    }
+
+    if clean_addr == prog_pdu {
+        if (1..=30).contains(&value) {
+            m.program = value as u8;
+            return Some(format!("Modbus: Machine #{} program set to {}", m.id, value));
+        }
+        return Some(format!(
+            "Modbus: Machine #{} ignored out-of-range program {}",
+            m.id, value
         ));
     }
 
+    Some(format!(
+        "Modbus: Machine #{} — unhandled write reg {} = {} (no matching mapping)",
+        m.id, clean_addr, value
+    ))
+}
+
+fn apply_write_to_machine(
+    addr: u16,
+    value: u16,
+    m: &mut Machine,
+    cfg: &SimulatorConfig,
+    map: &RegisterMapping,
+    handle: &AppHandle,
+) {
+    if let Some(msg) = apply_write_core(addr, value, m, cfg, map) {
+        emit_modbus_log(handle, msg);
+    }
     let _ = handle.emit("machines-updated", ());
 }
 
@@ -467,11 +538,11 @@ fn apply_coil_write_to_machine(
     // Standard Modbus coil ON is 0xFF00
     if value == 0xFF00 {
         if addr == 303 || addr == 302 || addr == 1 {
-            apply_write_to_machine(map.write_start, 1, m, cfg, map, handle);
+            apply_write_to_machine(map.write_start.saturating_sub(1), 1, m, cfg, map, handle);
         } else if addr == 305 || addr == 304 || addr == 3 {
-            apply_write_to_machine(map.write_stop, 1, m, cfg, map, handle);
+            apply_write_to_machine(map.write_stop.saturating_sub(1), 1, m, cfg, map, handle);
         } else if addr == 301 || addr == 300 || addr == 0 {
-            apply_write_to_machine(map.write_error_reset, 1, m, cfg, map, handle);
+            apply_write_to_machine(map.write_error_reset.saturating_sub(1), 1, m, cfg, map, handle);
         }
     }
 }
@@ -1537,10 +1608,10 @@ mod tests {
         assert_eq!(words[10], 12); // 811 program remain min
         assert_eq!(words[11], 30); // 812 program remain sec
         assert_eq!(words[12], 600);// 813 rpm
-        assert_eq!(words[13], 120);// 814 total coins
+        assert_eq!(words[13], 12); // 814 total coins (120 THB / 10 = 12 coins)
         assert_eq!(words[17], 2);  // 818 program
-        assert_eq!(words[34], 40); // 835 current coins
-        assert_eq!(words[35], 120);// 836 cashbox coins
+        assert_eq!(words[34], 4);  // 835 current coins (40 THB / 10 = 4 coins)
+        assert_eq!(words[35], 12); // 836 cashbox coins (120 THB / 10 = 12 coins)
         assert_eq!(words[4], 0);   // 805 door closed -> 0
 
         m.door_status = 1; // Opened
@@ -1565,12 +1636,159 @@ mod tests {
         assert_eq!(words[5], 3);   // 806 remain min
         assert_eq!(words[6], 5);   // 807 remain sec
         assert_eq!(words[8], 3);   // 809 programNo
-        assert_eq!(words[33], 20); // 834 current coins
-        assert_eq!(words[35], 200);// 836 total coins
+        assert_eq!(words[33], 2);  // 834 current coins (20 THB / 10 = 2 coins)
+        assert_eq!(words[35], 20); // 836 total coins (200 THB / 10 = 20 coins)
 
         let coils = fc01_response(1, 32, 15, &m).expect("fc01 response");
         // LB34 is index 1 (bit 1 of byte 0) -> 0x02
         assert_eq!(coils[3] & 0x02, 0x02);
+    }
+
+    #[test]
+    fn washer_write_306_selects_program_and_305_inserts_coins_without_overlap() {
+        let cfg = SimulatorConfig::default();
+        let map = &cfg.washer_mapping;
+        let mut m = Machine::new_washer(1, 1, None);
+        m.program = 1;
+        m.coins = 0;
+
+        // KH18070HSE 4X307 (PDU 306 = 0x0132): Select program P3 — must NOT add coins
+        apply_write_core(306, 3, &mut m, &cfg, map);
+        assert_eq!(m.program, 3);
+        assert_eq!(m.coins, 0);
+
+        // KH18070HSE 4X306 (PDU 305 = 0x0131): Insert 1 coin — must NOT trigger washer STOP
+        apply_write_core(305, 1, &mut m, &cfg, map);
+        assert_eq!(m.coins, 10);
+        assert_eq!(m.program, 3);
+
+        // Starting P3 (50 THB) with only 10 THB must be rejected (no double x10 bug)
+        apply_write_core(302, 1, &mut m, &cfg, map);
+        assert_eq!(m.state, crate::types::MachineState::Idle);
+        assert_eq!(m.coins, 10);
+
+        // Insert 4 more coins -> total 50 THB -> start P3 cleanly with 0 change
+        apply_write_core(305, 4, &mut m, &cfg, map);
+        assert_eq!(m.coins, 50);
+        let resp_before = fc03_response_dynamic(1, 800, 37, &m, map, &cfg).expect("fc03");
+        let words_before = decode_fc03_words(&resp_before);
+        assert_eq!(words_before[34], 5); // 5X835 = 5 coins
+
+        // KH18070HSE 4X303 (PDU 302 = 0x012E): Start
+        apply_write_core(302, 1, &mut m, &cfg, map);
+        assert_eq!(m.state, crate::types::MachineState::Filling);
+        assert_eq!(m.program, 3);
+        assert_eq!(m.coins, 0);
+        assert_eq!(m.total_coins, 50);
+
+        let resp_after = fc03_response_dynamic(1, 800, 37, &m, map, &cfg).expect("fc03");
+        let words_after = decode_fc03_words(&resp_after);
+        assert_eq!(words_after[17], 3); // 5X818 = program 3
+        assert_eq!(words_after[34], 0); // 5X835 = 0 coins remaining
+        assert_eq!(words_after[13], 5); // 5X814 = 5 total coins
+
+        // KH18070HSE 4X305 (PDU 304 = 0x0130): Stop
+        apply_write_core(304, 1, &mut m, &cfg, map);
+        assert_eq!(m.state, crate::types::MachineState::Idle);
+    }
+
+    #[test]
+    fn write_ten_or_more_coins_converts_coin_count_not_baht() {
+        let cfg = SimulatorConfig::default();
+        let map = &cfg.washer_mapping;
+        let mut m = Machine::new_washer(1, 1, None);
+
+        // 10 coins on 4X306 (PDU 305) = 100 THB (10 coins), NOT 10 THB
+        apply_write_core(305, 10, &mut m, &cfg, map);
+        assert_eq!(m.coins, 100);
+        let resp = fc03_response_dynamic(1, 800, 37, &m, map, &cfg).expect("fc03");
+        let words = decode_fc03_words(&resp);
+        assert_eq!(words[34], 10);
+    }
+
+    #[test]
+    fn dryer_write_sequence_program_coins_start_topup_and_stop() {
+        let cfg = SimulatorConfig::default();
+        let map = &cfg.dryer_mapping;
+        let mut m = Machine::new_dryer(2, 1, None);
+
+        // Select P3 (50 THB, 50 min), insert 5 coins, start
+        apply_write_core(306, 3, &mut m, &cfg, map);
+        assert_eq!(m.program, 3);
+        assert_eq!(m.coins, 0);
+
+        apply_write_core(305, 5, &mut m, &cfg, map);
+        assert_eq!(m.coins, 50);
+
+        apply_write_core(302, 1, &mut m, &cfg, map);
+        assert_eq!(m.state, crate::types::MachineState::Drying);
+        assert_eq!(m.coins, 0);
+        assert_eq!(m.total_coins, 50);
+        let base_remain = m.time_remaining;
+
+        // Mid-cycle top-up: 2 coins (20 THB) = +10 min (+600s)
+        apply_write_core(305, 2, &mut m, &cfg, map);
+        assert_eq!(m.time_remaining, base_remain + 600);
+        assert_eq!(m.total_coins, 70);
+
+        let dryer_state_reg = |m: &Machine| {
+            let resp = fc03_response_dynamic(1, 800, 37, m, map, &cfg).expect("fc03");
+            decode_fc03_words(&resp)[3]
+        };
+        assert_eq!(dryer_state_reg(&m), 2); // Drying
+
+        // Dryer 4X304 (PDU 303): drying (2) -> cool-down (3) -> finish (4) -> idle (1)
+        apply_write_core(303, 1, &mut m, &cfg, map);
+        assert_eq!(m.state, crate::types::MachineState::Drying);
+        assert_eq!(m.current_step, 1);
+        assert!(m.time_remaining > 0 && m.time_remaining < base_remain);
+        assert_eq!(dryer_state_reg(&m), 3); // Cool Down
+
+        apply_write_core(303, 1, &mut m, &cfg, map);
+        assert_eq!(m.state, crate::types::MachineState::Completed);
+        assert_eq!(m.time_remaining, 0);
+        assert_eq!(dryer_state_reg(&m), 4); // Finish
+
+        apply_write_core(303, 1, &mut m, &cfg, map);
+        assert_eq!(m.state, crate::types::MachineState::Idle);
+        assert_eq!(dryer_state_reg(&m), 1); // Standby / Idle
+    }
+
+    #[test]
+    fn washer_advance_303_steps_through_fill_wash_rinse_spin_to_completed() {
+        let cfg = SimulatorConfig::default();
+        let map = &cfg.washer_mapping;
+        let mut m = Machine::new_washer(1, 1, None);
+
+        // Start P2 (45 min: Fill 13m -> Wash 20m -> Rinse 6m -> Spin 6m)
+        apply_write_core(306, 2, &mut m, &cfg, map);
+        apply_write_core(305, 4, &mut m, &cfg, map);
+        apply_write_core(302, 1, &mut m, &cfg, map);
+        assert_eq!(m.state, crate::types::MachineState::Filling);
+
+        let step_no = |m: &Machine| {
+            let resp = fc03_response_dynamic(1, 800, 37, m, map, &cfg).expect("fc03");
+            decode_fc03_words(&resp)[18]
+        };
+        assert_eq!(step_no(&m), 1); // Fill
+
+        // KH18070HSE 4X304 (PDU 303): Fill -> Wash -> Rinse -> Spin -> Completed
+        apply_write_core(303, 1, &mut m, &cfg, map);
+        assert_eq!(m.state, crate::types::MachineState::Washing);
+        assert_eq!(step_no(&m), 2);
+
+        apply_write_core(303, 1, &mut m, &cfg, map);
+        assert_eq!(m.state, crate::types::MachineState::Rinsing);
+        assert_eq!(step_no(&m), 3);
+
+        apply_write_core(303, 1, &mut m, &cfg, map);
+        assert_eq!(m.state, crate::types::MachineState::Spinning);
+        assert_eq!(step_no(&m), 4);
+
+        apply_write_core(303, 1, &mut m, &cfg, map);
+        assert_eq!(m.state, crate::types::MachineState::Completed);
+        assert_eq!(m.time_remaining, 0);
+        assert_eq!(step_no(&m), 0); // Standby
     }
 
     #[test]

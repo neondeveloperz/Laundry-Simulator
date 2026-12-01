@@ -292,7 +292,7 @@ export function VirtualPlcView({ onToast }: VirtualPlcViewProps) {
                         disabled={!connected || !config}
                         onClick={() => {
                           const m = getMapping("washer")
-                          if (m) sendRequest({ unitId: 1, fc: 6, address: m.write_coins, valueOrQty: getPrice("washer", washerProg) })
+                          if (m) sendRequest({ unitId: 1, fc: 6, address: Math.max(0, m.write_coins - 1), valueOrQty: Math.max(1, Math.floor(getPrice("washer", washerProg) / 10)) })
                         }}
                         className="flex-1 text-[10px] h-7 bg-card"
                       >
@@ -304,7 +304,7 @@ export function VirtualPlcView({ onToast }: VirtualPlcViewProps) {
                         disabled={!connected || !config}
                         onClick={() => {
                           const m = getMapping("washer")
-                          if (m) sendRequest({ unitId: 1, fc: 6, address: m.write_program, valueOrQty: washerProg })
+                          if (m) sendRequest({ unitId: 1, fc: 6, address: Math.max(0, m.write_program - 1), valueOrQty: washerProg })
                         }}
                         className="flex-1 text-[10px] h-7 bg-card"
                       >
@@ -319,7 +319,7 @@ export function VirtualPlcView({ onToast }: VirtualPlcViewProps) {
                         disabled={!connected || !config}
                         onClick={() => {
                           const m = getMapping("washer")
-                          if (m) sendRequest({ unitId: 1, fc: 6, address: m.write_start, valueOrQty: 1 })
+                          if (m) sendRequest({ unitId: 1, fc: 6, address: Math.max(0, m.write_start - 1), valueOrQty: 1 })
                         }}
                         className="flex-1 text-[10px] h-7 bg-card"
                       >
@@ -331,7 +331,7 @@ export function VirtualPlcView({ onToast }: VirtualPlcViewProps) {
                         disabled={!connected || !config}
                         onClick={() => {
                           const m = getMapping("washer")
-                          if (m) sendRequest({ unitId: 1, fc: 6, address: m.write_stop, valueOrQty: 1 })
+                          if (m) sendRequest({ unitId: 1, fc: 6, address: Math.max(0, m.write_stop - 1), valueOrQty: 1 })
                         }}
                         className="flex-1 text-[10px] h-7 bg-card text-red-500 hover:text-red-600 hover:bg-red-500/10"
                       >
@@ -377,7 +377,7 @@ export function VirtualPlcView({ onToast }: VirtualPlcViewProps) {
                         disabled={!connected || !config}
                         onClick={() => {
                           const m = getMapping("dryer")
-                          if (m) sendRequest({ unitId: 2, fc: 6, address: m.write_coins, valueOrQty: getPrice("dryer", dryerProg) })
+                          if (m) sendRequest({ unitId: 2, fc: 6, address: Math.max(0, m.write_coins - 1), valueOrQty: Math.max(1, Math.floor(getPrice("dryer", dryerProg) / 10)) })
                         }}
                         className="flex-1 text-[10px] h-7 bg-card"
                       >
@@ -389,7 +389,7 @@ export function VirtualPlcView({ onToast }: VirtualPlcViewProps) {
                         disabled={!connected || !config}
                         onClick={() => {
                           const m = getMapping("dryer")
-                          if (m) sendRequest({ unitId: 2, fc: 6, address: m.write_program, valueOrQty: dryerProg })
+                          if (m) sendRequest({ unitId: 2, fc: 6, address: Math.max(0, m.write_program - 1), valueOrQty: dryerProg })
                         }}
                         className="flex-1 text-[10px] h-7 bg-card"
                       >
@@ -404,7 +404,7 @@ export function VirtualPlcView({ onToast }: VirtualPlcViewProps) {
                         disabled={!connected || !config}
                         onClick={() => {
                           const m = getMapping("dryer")
-                          if (m) sendRequest({ unitId: 2, fc: 6, address: m.write_start, valueOrQty: 1 })
+                          if (m) sendRequest({ unitId: 2, fc: 6, address: Math.max(0, m.write_start - 1), valueOrQty: 1 })
                         }}
                         className="flex-1 text-[10px] h-7 bg-card"
                       >
@@ -416,7 +416,7 @@ export function VirtualPlcView({ onToast }: VirtualPlcViewProps) {
                         disabled={!connected || !config}
                         onClick={() => {
                           const m = getMapping("dryer")
-                          if (m) sendRequest({ unitId: 2, fc: 6, address: m.write_error_reset, valueOrQty: 1 })
+                          if (m) sendRequest({ unitId: 2, fc: 6, address: Math.max(0, m.write_error_reset - 1), valueOrQty: 1 })
                         }}
                         className="flex-1 text-[10px] h-7 bg-card text-red-500 hover:text-red-600 hover:bg-red-500/10"
                       >
