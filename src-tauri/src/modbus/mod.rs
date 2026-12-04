@@ -45,8 +45,10 @@ fn get_coil_value(bit_addr: u16, m: &Machine) -> bool {
     // Both 1-based and 0-based wire address support (e.g. LB16 is 16 or 15)
     if m.machine_type == MachineType::Washer {
         match bit_addr {
-            // LB2 / LB110: Door closed ok
-            1 | 2 | 109 | 110 => m.door_status != 1,
+            // LB2: Door closed ok
+            1 | 2 => m.door_status != 1,
+            // LB110: real KH18070HSE reports it inverted from the manual — 1 = door open
+            109 | 110 => m.door_status == 1,
             // LB16: Door switch (0=Open, 1=Closed)
             15 | 16 => m.door_status != 1,
             // LB112: Door bolt lock (1=Locked)
